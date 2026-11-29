@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Set
+import logging
+import re
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Set
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
@@ -18,8 +22,13 @@ from apt_agent.models import (
     CaseResult,
     Locator,
     Prediction,
+    RawRecord,
     RunContext,
 )
+
+
+_DIAGNOSTICS = logging.getLogger(f"{__name__}.diagnostics")
+_WINDOWS_EVENT_XML = re.compile(r"\s*(?:<\?xml\b[^?]*\?>\s*)?<Event(?=[\s/>])")
 
 
 def to_prediction(
@@ -65,7 +74,21 @@ def analyze_records(
 ) -> dict[str, Any]:
     """Consume a scene once and export a JSON-compatible prediction."""
     ctx, result = _investigate_records(records, config, valid_physical_ids, locator_map)
-    return to_prediction(ctx, result)
+    prediction = to_prediction(ctx, result)
+    if _DIAGNOSTICS.isEnabledFor(logging.DEBUG):
+        _DIAGNOSTICS.debug(
+            "Prediction stage completed",
+            extra={
+                "pipeline_diagnostics": {
+                    "phase": "prediction",
+                    "run_id": ctx.run_id,
+                    "physical_prediction_count": len(prediction["physical_id_set"]),
+                    "tactic_count": len(prediction["ta_physical_ids"]),
+                    "tactic_reference_count": sum(map(len, prediction["ta_physical_ids"].values())),
+                }
+            },
+        )
+    return prediction
 
 
 def investigate_records(
@@ -121,13 +144,66 @@ def _run_case(
         config=effective_config,
         valid_physical_ids=store.physical_id_frozenset(),
     )
-    normalized = Normalizer.normalize_batch(ctx, store)
+    diagnostics_enabled = _DIAGNOSTICS.isEnabledFor(logging.DEBUG)
+    started = perf_counter() if diagnostics_enabled else 0.0
+    normalized = Normalizer.normalize_batch(ctx, _records_for_normalization(store))
+    normalized_at = perf_counter() if diagnostics_enabled else 0.0
     detection = (
         DetectionCoordinator(effective_config).detect(ctx, normalized.events)
         if normalized.events else DetectionResult()
     )
+    detected_at = perf_counter() if diagnostics_enabled else 0.0
     result = run_investigation(
         ctx, store, normalized.events, detection, budget_manager=budget
     )
     result.unresolved.extend(normalized.gaps)
+    if diagnostics_enabled:
+        coverage_counts = Counter(
+            (str(item.engine), str(item.status), _coverage_reason_code(item.reason))
+            for item in result.coverage
+        )
+        _DIAGNOSTICS.debug(
+            "Investigation stages completed",
+            extra={
+                "pipeline_diagnostics": {
+                    "phase": "investigation",
+                    "run_id": ctx.run_id,
+                    "input_physical_count": len(ctx.valid_physical_ids),
+                    "normalized_event_count": len(normalized.events),
+                    "normalization_gap_count": len(normalized.gaps),
+                    "detector_hit_count": len(detection.hits),
+                    "coverage": [
+                        {"engine": engine, "status": status, "reason_code": reason, "count": count}
+                        for (engine, status, reason), count in coverage_counts.items()
+                    ],
+                    "attack_event_count": len(result.attack_event_ids),
+                    "unresolved_count": len(result.unresolved),
+                    "stop_reason": str(result.stop_reason),
+                    "normalization_seconds": normalized_at - started,
+                    "detection_seconds": detected_at - normalized_at,
+                    "investigation_seconds": perf_counter() - detected_at,
+                }
+            },
+        )
     return ctx, result
+
+
+def _records_for_normalization(store: RawEvidenceStore) -> Iterator[RawRecord]:
+    """Strip a transport BOM for XML parsing and retain the original evidence."""
+    for record in store.iter_records():
+        raw_text = record.payload.get("raw_text")
+        if isinstance(raw_text, str) and raw_text.startswith("\ufeff"):
+            if _WINDOWS_EVENT_XML.match(raw_text, 1):
+                payload = {**record.payload, "raw_text": raw_text[1:]}
+                yield record.model_copy(update={"payload": payload})
+                continue
+        yield record
+
+
+def _coverage_reason_code(reason: str | None) -> str | None:
+    if not reason:
+        return None
+    code = reason.partition(":")[0]
+    if code in {"engine_disabled", "binary_not_found"}:
+        return code
+    return "other"

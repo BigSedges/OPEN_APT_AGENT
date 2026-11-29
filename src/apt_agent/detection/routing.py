@@ -23,13 +23,102 @@ def _key(value: object) -> str:
 class Logsource:
     product: str
     service: str
+    category: str = ""
 
     def matches(self, event: Event) -> bool:
         products, services = _event_scope(event)
+        if (self.product and self.product not in products) or (
+            self.service and self.service not in services
+        ):
+            return False
+
+        category = self.category.strip().lower() if isinstance(self.category, str) else ""
+        if category in _SEMANTIC_RULE_CATEGORIES:
+            observed = _semantic_event_category(event)
+            if observed is not None:
+                return observed == category
+
         return (
-            (not self.product or self.product in products)
-            and (not self.service or self.service in services)
+            self.category != "process_creation"
+            or "windows" not in products
+            or "sysmon" not in services
+            or _matches_sysmon_process_creation(event)
         )
+
+
+_SEMANTIC_RULE_CATEGORIES = frozenset({
+    "process_creation", "process_termination", "network_connection", "image_load",
+    "file_event", "registry_event", "dns_query", "process_access",
+})
+
+_WINDOWS_EVENT_CATEGORIES = (
+    (
+        "microsoft-windows-sysmon",
+        "microsoft-windows-sysmon/operational",
+        (
+            (1, "process_creation"), (3, "network_connection"),
+            (5, "process_termination"), (7, "image_load"), (10, "process_access"),
+            (11, "file_event"), (12, "registry_event"), (13, "registry_event"),
+            (14, "registry_event"), (22, "dns_query"),
+        ),
+    ),
+    (
+        "microsoft-windows-security-auditing",
+        "security",
+        ((4688, "process_creation"), (4689, "process_termination"), (5156, "network_connection")),
+    ),
+    ("microsoft-windows-kernel-general", "system", ((1, "__known_other__"),)),
+)
+
+_ZEEK_EVENT_CATEGORIES = (
+    ("zeek_dns", "dns", "dns_query"),
+    ("zeek_conn", "conn", "network_connection"),
+)
+
+
+def _semantic_event_category(event: Event) -> str | None:
+    # None means there is not enough evidence to override the legacy decision.
+    source = event.source_type.strip().lower() if isinstance(event.source_type, str) else ""
+    fields = event.fields
+    for source_type, log_type, category in _ZEEK_EVENT_CATEGORIES:
+        if source != source_type:
+            continue
+        product = fields.get("log_source")
+        subtype = fields.get("zeek_log_type")
+        if (
+            isinstance(product, str)
+            and product.strip().lower() == "zeek"
+            and isinstance(subtype, str)
+            and subtype.strip().lower() == log_type
+        ):
+            return category
+        return None
+
+    if not source.startswith("winxml"):
+        return None
+    provider = fields.get("Provider_Name")
+    channel = fields.get("Channel")
+    if not isinstance(provider, str) or not isinstance(channel, str):
+        return None
+    provider, channel = provider.strip().lower(), channel.strip().lower()
+    event_id = fields.get("EventID")
+    if isinstance(event_id, str) and event_id.isascii():
+        digits = event_id.strip()
+        if digits.isdecimal() and len(digits) <= 10:
+            event_id = int(digits)
+    if type(event_id) is not int:
+        return None
+
+    for known_provider, known_channel, event_categories in _WINDOWS_EVENT_CATEGORIES:
+        if provider == known_provider and channel == known_channel:
+            return next((category for number, category in event_categories if number == event_id), None)
+    return None
+
+
+def _matches_sysmon_process_creation(event: Event) -> bool:
+    # Network connection and image load are known incompatible Sysmon events.
+    # Preserve prior behavior when the event type has not been classified.
+    return event.fields.get("EventID") not in (3, 7, "3", "7")
 
 
 def _event_scope(event: Event) -> tuple[set[str], set[str]]:
@@ -93,8 +182,12 @@ def read_rule_logsources(rules_path: Path | None) -> dict[str, Logsource]:
             if not isinstance(doc, dict) or not isinstance(doc.get("logsource"), dict):
                 continue
             source = doc["logsource"]
-            scope = Logsource(_key(source.get("product")), _key(source.get("service")))
-            if scope.product or scope.service:
+            scope = Logsource(
+                _key(source.get("product")),
+                _key(source.get("service")),
+                _key(source.get("category")),
+            )
+            if scope.product or scope.service or scope.category:
                 for rule_id in (doc.get("id"), doc.get("title")):
                     if isinstance(rule_id, str) and rule_id:
                         scopes[rule_id] = scope
