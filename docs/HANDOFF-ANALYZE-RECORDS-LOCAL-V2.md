@@ -14,7 +14,13 @@
 
 ## 发布内容与复现
 
-本分支在 `f9fabad` 上新增本文。三项接入代码、配置和运行产物保存在独立本地候选及实验归档。建议接手者使用同一代码基座和记录的引擎版本，复跑时使用新的输出目录。以下路径相对于本地交接工作区。
+**接手入口**　[下载实验续接包](../APT-experiment-handoff-local-v2.zip)。包中包含三项修复已接入的本地候选、原始实验任务清单、独立合成实验及历史回归材料、`README.md` 和 `replay.py`。解压后按 README 安装 Python 依赖并配置引擎路径，即可复跑。包内 `SHA256SUMS` 可核对各文件。
+
+- 引擎发行页提供对应平台的二进制。[Chainsaw 2.18.0](https://github.com/WithSecureOpenSource/chainsaw/releases/tag/v2.18.0) · [RSigma 0.28.0](https://github.com/timescale/rsigma/releases/tag/v0.28.0) · [Zircolite 4.8.0](https://github.com/wagga40/Zircolite/releases/tag/v4.8.0)
+- 完整规则回放使用 SigmaHQ `r2026-07-01` 发行版的 `rules/` 目录，目录内版本元数据对应提交 `552f3fee420ef232a8e5790c4fae591847e32347`。[SigmaHQ 发行包](https://github.com/SigmaHQ/sigma/releases/tag/r2026-07-01)
+- 续接包已经从独立解压目录复跑，六组候选验证和 31 项历史回归全部通过。外层 ZIP 的 SHA256 为 `b6e0cfd35d61bf1d3cdeb876303fa2e9633ffad903b2d7b3a997bbacd525a0c3`。
+
+本分支基于 `f9fabad` 发布交接文档和实验续接包。以下路径相对于续接包的解压目录。复跑时使用新的输出目录。
 
 - `local-v2-f9fabad/` 保存候选源码、映射和试点配置。Windows 映射见 `mappings/sigma-event-logs-json.yml`，Zeek 映射见 `mappings/chainsaw-non-windows.yml`，Zircolite 试点规则见 `rules/validation/zircolite/zeek.yml`。
 - `experiments/EXP-013/validate_local_candidate.py` 通过项目接口验证联合面板、留出、Windows 完整目录、归档 Chainsaw 与 Zircolite、有序关联和新边界。实测记录及历史回归见 `experiments/EXP-013/local-candidate-validation/`。
